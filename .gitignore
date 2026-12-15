@@ -60,6 +60,8 @@ report.[0-9]*.[0-9]*.[0-9]*.[0-9]*.json
 /generated/prisma
 
 .deploy-nest.yml
+# Завантажені файли (фото авто, зображення навчання)
+/uploads
 
 # local data and secrets (never commit)
 /*.sql

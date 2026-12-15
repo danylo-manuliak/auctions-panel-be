@@ -1,3 +1,4 @@
+import { Audit } from '../audit-log/audit.decorator';
 import { Body, Controller, Delete, Get, Param, Patch, Post, Query, Req, UseGuards } from '@nestjs/common';
 import { ApiBody, ApiCreatedResponse, ApiQuery, getSchemaPath } from '@nestjs/swagger';
 import { Roles } from '@prisma/client';
@@ -7,7 +8,6 @@ import { RolesDecorator } from '../decorators/roles.decorator';
 import { AuctionsService } from './auctions.service';
 import { AddPathSchema, AddPathSwaggerDto, type AddPathDto } from './dto/add-path.dto';
 import { AddSelectorSchema, AddSelectorSwaggerDto, type AddSelectorDto } from './dto/add-selector.dto';
-import { AddUserSchema, AddUserSwaggerDto, type AddUserDto } from './dto/add-user.dto';
 import {
   CreateAuctionSchema,
   CreateAuctionSwaggerDto,
@@ -31,8 +31,8 @@ export class AuctionsController {
   }
 
   @Get(':id/forbidden-paths')
-  getForbiddenPath(@Param('id') auctionId: string) {
-    return this.auctionsService.getForbiddenPath(auctionId);
+  getForbiddenPath(@Param('id') auctionId: string, @Req() req) {
+    return this.auctionsService.getForbiddenPath(auctionId, req.user);
   }
 
   @Get(':id/forbidden-selectors')
@@ -41,108 +41,85 @@ export class AuctionsController {
   }
 
   @Get(':id/allowed-paths')
-  getAllowedPath(@Param('id') auctionId: string) {
-    return this.auctionsService.getAllowedPath(auctionId);
+  getAllowedPath(@Param('id') auctionId: string, @Req() req) {
+    return this.auctionsService.getAllowedPath(auctionId, req.user);
   }
 
   @UseGuards(RolesGuard)
-  @RolesDecorator(Roles.Admin, Roles.SuperAdmin)
-  @Post(':id/add-user')
-  @ApiBody({ type: AddUserSwaggerDto })
-  @ApiCreatedResponse({
-    description: 'User successfully added',
-    schema: {
-      allOf: [{ $ref: getSchemaPath(AddUserSwaggerDto) }],
-    },
-  })
-  addUser(@Param('id') auctionId: string, @Body() body: AddUserDto, @Req() req) {
-    const data = AddUserSchema.parse(body);
-    return this.auctionsService.addUser(auctionId, data.userId, req.user);
-  }
-
-  @UseGuards(RolesGuard)
-  @RolesDecorator(Roles.Admin, Roles.SuperAdmin)
+  @RolesDecorator(Roles.SuperAdmin)
+  @Audit('rules.selector.add', 'Аукціону {params.id} додано заборонений елемент {body.selector}')
   @Post(':id/selector')
   @ApiBody({ type: AddSelectorSwaggerDto })
   @ApiCreatedResponse({
     description: 'Selector is now forbidden',
   })
-  addSelector(@Param('id') auctionId: string, @Body() body: AddSelectorDto, @Req() req) {
+  addSelector(@Param('id') auctionId: string, @Body() body: AddSelectorDto) {
     const data = AddSelectorSchema.parse(body);
-    return this.auctionsService.addSelector(auctionId, data, req.user);
+    return this.auctionsService.addSelector(auctionId, data);
   }
 
   @UseGuards(RolesGuard)
-  @RolesDecorator(Roles.Admin, Roles.SuperAdmin)
+  @RolesDecorator(Roles.SuperAdmin)
+  @Audit('rules.allowed.add', 'Аукціону {params.id} додано дозволену сторінку {body.path}')
   @Post(':id/allowed')
   @ApiBody({ type: AddPathSwaggerDto })
   @ApiCreatedResponse({
     description: 'Path is allowed',
   })
-  addPathAllowed(@Param('id') auctionId: string, @Body() body: AddPathDto, @Req() req) {
+  addPathAllowed(@Param('id') auctionId: string, @Body() body: AddPathDto) {
     const data = AddPathSchema.parse(body);
-    return this.auctionsService.addPathAllowed(auctionId, data, req.user);
+    return this.auctionsService.addPathAllowed(auctionId, data);
   }
 
   @UseGuards(RolesGuard)
-  @RolesDecorator(Roles.Admin, Roles.SuperAdmin)
+  @RolesDecorator(Roles.SuperAdmin)
+  @Audit('rules.forbidden.add', 'Аукціону {params.id} додано заборонений перехід {body.path}')
   @Post(':id/forbidden')
   @ApiBody({ type: AddPathSwaggerDto })
   @ApiCreatedResponse({
     description: 'Path is allowed',
   })
-  addPathForbidden(@Param('id') auctionId: string, @Body() body: AddPathDto, @Req() req) {
+  addPathForbidden(@Param('id') auctionId: string, @Body() body: AddPathDto) {
     const data = AddPathSchema.parse(body);
-    return this.auctionsService.addPathForbidden(auctionId, data, req.user);
+    return this.auctionsService.addPathForbidden(auctionId, data);
   }
 
   @UseGuards(RolesGuard)
-  @RolesDecorator(Roles.Admin, Roles.SuperAdmin)
+  @RolesDecorator(Roles.SuperAdmin)
+  @Audit('rules.allowed.remove', 'Видалено дозволену сторінку {params.id}')
   @Delete('remove-allowed-path/:id')
   @ApiCreatedResponse({
     description: 'Path deleted',
   })
-  deletePathAllowed(@Param('id') id: string, @Req() req) {
-    return this.auctionsService.deletePathAllowed(id, req.user);
+  deletePathAllowed(@Param('id') id: string) {
+    return this.auctionsService.deletePathAllowed(id);
   }
 
   @UseGuards(RolesGuard)
-  @RolesDecorator(Roles.Admin, Roles.SuperAdmin)
+  @RolesDecorator(Roles.SuperAdmin)
+  @Audit('rules.forbidden.remove', 'Видалено заборонений перехід {params.id}')
   @Delete('remove-forbidden-path/:id')
   @ApiCreatedResponse({
     description: 'Path deleted',
   })
-  deletePathForbidden(@Param('id') id: string, @Req() req) {
-    return this.auctionsService.deletePathForbidden(id, req.user);
+  deletePathForbidden(@Param('id') id: string) {
+    return this.auctionsService.deletePathForbidden(id);
   }
 
   @UseGuards(RolesGuard)
-  @RolesDecorator(Roles.Admin, Roles.SuperAdmin)
+  @RolesDecorator(Roles.SuperAdmin)
+  @Audit('rules.selector.remove', 'Видалено заборонений елемент {params.id}')
   @Delete('remove-forbidden-selector/:id')
   @ApiCreatedResponse({
     description: 'Path deleted',
   })
-  deleteSelectorForbidden(@Param('id') id: string, @Req() req) {
-    return this.auctionsService.deleteSelector(id, req.user);
+  deleteSelectorForbidden(@Param('id') id: string) {
+    return this.auctionsService.deleteSelector(id);
   }
 
   @UseGuards(RolesGuard)
-  @RolesDecorator(Roles.Admin, Roles.SuperAdmin)
-  @Delete(':id/remove-user')
-  @ApiBody({ type: AddUserSwaggerDto })
-  @ApiCreatedResponse({
-    description: 'User successfully created',
-    schema: {
-      allOf: [{ $ref: getSchemaPath(AddUserSwaggerDto) }],
-    },
-  })
-  removeUser(@Param('id') auctionId: string, @Body() body: AddUserDto, @Req() req) {
-    const data = AddUserSchema.parse(body);
-    return this.auctionsService.removeUser(auctionId, data.userId, req.user);
-  }
-
-  @UseGuards(RolesGuard)
-  @RolesDecorator(Roles.Admin, Roles.SuperAdmin)
+  @RolesDecorator(Roles.SuperAdmin)
+  @Audit('catalog.auction.create', 'Створено аукціон «{result.title}» ({result.url})')
   @Post()
   @ApiBody({ type: CreateAuctionSwaggerDto })
   @ApiCreatedResponse({
@@ -159,9 +136,9 @@ export class AuctionsController {
       ],
     },
   })
-  create(@Body() createAuctionDto: CreateAuctionDto, @Req() req) {
+  create(@Body() createAuctionDto: CreateAuctionDto) {
     const data = CreateAuctionSchema.parse(createAuctionDto);
-    return this.auctionsService.create(data, req.user);
+    return this.auctionsService.create(data);
   }
 
   @Get('group/:groupId')
@@ -175,7 +152,8 @@ export class AuctionsController {
   }
 
   @UseGuards(RolesGuard)
-  @RolesDecorator(Roles.Admin, Roles.SuperAdmin)
+  @RolesDecorator(Roles.SuperAdmin)
+  @Audit('catalog.auction.update', 'Змінено аукціон «{result.title}»')
   @Patch(':id')
   @ApiBody({ type: CreateAuctionSwaggerDto })
   @ApiCreatedResponse({
@@ -192,15 +170,16 @@ export class AuctionsController {
       ],
     },
   })
-  update(@Param('id') id: string, @Body() updateAuctionDto: UpdateAuctionDto, @Req() req) {
+  update(@Param('id') id: string, @Body() updateAuctionDto: UpdateAuctionDto) {
     const data = UpdateAuctionSchema.parse(updateAuctionDto);
-    return this.auctionsService.update(id, data, req.user);
+    return this.auctionsService.update(id, data);
   }
 
   @UseGuards(RolesGuard)
-  @RolesDecorator(Roles.Admin, Roles.SuperAdmin)
+  @RolesDecorator(Roles.SuperAdmin)
+  @Audit('catalog.auction.delete', 'Видалено аукціон «{result.title}»')
   @Delete(':id')
-  remove(@Param('id') id: string, @Req() req) {
-    return this.auctionsService.remove(id, req.user);
+  remove(@Param('id') id: string) {
+    return this.auctionsService.remove(id);
   }
 }

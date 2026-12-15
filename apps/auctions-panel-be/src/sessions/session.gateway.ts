@@ -1,197 +1,178 @@
-import { Inject } from '@nestjs/common';
+import { Inject, Logger } from '@nestjs/common';
+import { ConfigService } from '@nestjs/config';
+import { JwtService } from '@nestjs/jwt';
 import { ClientProxy } from '@nestjs/microservices';
 import {
   ConnectedSocket,
   MessageBody,
   OnGatewayConnection,
   OnGatewayDisconnect,
+  OnGatewayInit,
   SubscribeMessage,
   WebSocketGateway,
   WebSocketServer,
 } from '@nestjs/websockets';
 import { Server, Socket } from 'socket.io';
+import { authenticateSocket } from '../auth/socket-auth';
+import { corsOrigins } from '../utils/cors';
+import { PrismaService } from '../prisma/prisma.service';
+import { SessionRoomNotifier } from './session-room.notifier';
+import { SessionRulesService } from './session-rules.service';
 import { SessionsService } from './sessions.service';
 
-// Додаємо інтерфейс для збереження контексту відключення
-interface DisconnectData {
-  timeout: NodeJS.Timeout;
-  sessionId: string;
+// Скільки чекаємо на повернення вкладки після обриву сокета (оновлення сторінки, мережа).
+const RECONNECT_GRACE_MS = 10_000;
+
+type JoinPayload = {
   auctionId: string;
   auctionAuthId: string;
-}
+  width: number;
+  height: number;
+  // Сесія, яку вкладка вже мала (відновлення після оновлення сторінки).
+  sessionId?: string;
+  // Ідентифікатор запиту вкладки: повертається у session_ready / session_error, щоб
+  // відповідь потрапила саме в ту вкладку, яка її чекає.
+  requestId?: string;
+};
 
 @WebSocketGateway({
-  cors: {
-    origin: ['http://localhost:5173', 'http://127.0.0.1:5173', 'https://auctions-be.duckdns.org', 'https://panel.caddyluck.com.ua'],
-  },
+  cors: { origin: corsOrigins(), credentials: true },
   pingTimeout: 60000,
   pingInterval: 25000,
 })
-export class SessionGateway implements OnGatewayConnection, OnGatewayDisconnect {
+export class SessionGateway implements OnGatewayInit, OnGatewayConnection, OnGatewayDisconnect {
+  private readonly logger = new Logger(SessionGateway.name);
+
   @WebSocketServer()
   server!: Server;
 
-  // Змінюємо тип мапи, щоб зберігати деталі сесії
-  private disconnectTimeouts = new Map<string, DisconnectData>();
-
   constructor(
     private readonly sessionService: SessionsService,
-    @Inject('WORKER_SERVICE') private rabbitClient: ClientProxy
+    private readonly rules: SessionRulesService,
+    private readonly rooms: SessionRoomNotifier,
+    @Inject('WORKER_SERVICE') private rabbitClient: ClientProxy,
+    private readonly jwtService: JwtService,
+    private readonly config: ConfigService,
+    private readonly prisma: PrismaService,
   ) { }
 
-  private async executeLeaveLogic(sessionId: string, clientId: string) {
-    await this.sessionService.leaveSession(sessionId);
-    this.rabbitClient
-      .emit('webrtc_client_disconnect', { sessionId, clientId })
-      .subscribe({
-        error: (err) => console.error('Помилка відправки webrtc_client_disconnect:', err)
-      });
+  afterInit(server: Server) {
+    this.rooms.attach(server);
   }
 
-  handleConnection(client: Socket) {
-    console.log(`Клієнт підключився: ${client.id}`);
+  private authenticate(client: Socket): Promise<string | null> {
+    return authenticateSocket(client, this.jwtService, this.config, this.prisma);
   }
 
-  handleDisconnect(client: Socket) {
-    console.log(`Клієнт відключився: ${client.id}`);
-    const sessions = client.data.sessions as Map<string, { auctionId: string; auctionAuthId: string }> | undefined;
-    if (!sessions || sessions.size === 0) return;
+  private sessionsOf(client: Socket): Set<string> {
+    if (!client.data.sessions) client.data.sessions = new Set<string>();
+    return client.data.sessions;
+  }
 
-    sessions.forEach((data, sessionId) => {
-      // ВАЖЛИВО: якщо для цього sessionId вже є запланований таймаут
-      // (наприклад, від попереднього швидкого reload) — прибираємо його,
-      // інакше він завиcне і пізніше стре свіжіший запис/спричинить
-      // зайвий leaveSession.
-      const existing = this.disconnectTimeouts.get(sessionId);
-      if (existing) {
-        clearTimeout(existing.timeout);
-        this.disconnectTimeouts.delete(sessionId);
-      }
-
-      const timeout = setTimeout(() => {
-        console.log(`⏳ Час вийшов. Остаточно видаляємо клієнта з сесії ${sessionId}`);
-        this.executeLeaveLogic(sessionId, client.id).catch(console.error);
-        this.disconnectTimeouts.delete(sessionId);
-      }, 10000);
-
-      this.disconnectTimeouts.set(sessionId, {
-        timeout,
-        sessionId,
-        auctionId: data.auctionId,
-        auctionAuthId: data.auctionAuthId,
-      });
+  private closeWorkerPage(sessionId: string, clientId: string) {
+    this.rabbitClient.emit('webrtc_client_disconnect', { sessionId, clientId }).subscribe({
+      error: (err) => this.logger.error('Помилка відправки webrtc_client_disconnect', err),
     });
   }
 
-  @SubscribeMessage('join_auction')
-  async handleJoinAuction(
-    @ConnectedSocket() client: Socket,
-    @MessageBody()
-    data: {
-      userId: string;
-      auctionId: string;
-      auctionAuthId: string;
-      width: number;
-      height: number;
-      sessionId?: string;
-    }
-  ) {
-    try {
-      if (data.sessionId && client.rooms.has(data.sessionId)) {
-        console.log(`Клієнт вже знаходиться в кімнаті сесії ${data.sessionId}, пропускаємо інкремент`);
-        client.emit('session_ready', { sessionId: data.sessionId });
-        return;
-      }
-      let isReconect = false;
-
-      // Перевіряємо, чи є юзер в мапі на відключення
-      if (data.sessionId && this.disconnectTimeouts.has(data.sessionId)) {
-        const storedData = this.disconnectTimeouts.get(data.sessionId)!;
-
-        if (storedData.auctionId === data.auctionId && storedData.auctionAuthId === data.auctionAuthId) {
-          clearTimeout(storedData.timeout);
-          this.disconnectTimeouts.delete(data.sessionId);
-          console.log(`Скасовано відключення для сесії ${data.sessionId} (реконект)`);
-          isReconect = true;
-        } else {
-          console.log(`Примусово закриваємо стару сесію.`);
-          clearTimeout(storedData.timeout);
-          this.disconnectTimeouts.delete(data.sessionId);
-          this.executeLeaveLogic(storedData.sessionId, client.id).catch(console.error);
-          isReconect = false;
-        }
-      }
-
-      const session = await this.sessionService.initializeSession(
-        isReconect,
-        data.userId,
-        data.auctionId,
-        data.auctionAuthId,
-        data.width,
-        data.height,
-        data.sessionId
-      );
-
-      if (!client.data.sessions) {
-        client.data.sessions = new Map<string, { auctionId: string; auctionAuthId: string }>();
-      }
-      // Додаємо нову сесію в мапу сокета, не затираючи попередні!
-      client.data.sessions.set(session.id, {
-        auctionId: data.auctionId,
-        auctionAuthId: data.auctionAuthId
-      });
-
-      client.join(session.id);
-      client.emit('session_ready', { sessionId: session.id });
-    } catch (error) {
-      console.error('❌ Помилка в Gateway (join_auction):', error);
-      client.emit('error', { message: error });
+  async handleConnection(client: Socket) {
+    const userId = await this.authenticate(client);
+    if (!userId) {
+      client.emit('session_error', { message: 'Unauthorized' });
+      client.disconnect(true);
     }
   }
 
-  @SubscribeMessage('leave_auction')
-  async handleLeaveAuction(@ConnectedSocket() client: Socket, @MessageBody() payload: { sessionId: string, userId: string }) {
-    const { sessionId, userId } = payload;
-    if (!sessionId) return;
+  // Вкладки цього сокета закриваються не одразу: після оновлення сторінки нова вкладка
+  // підхоплює своє підключення (SessionsService.connect), і тоді закривати вже нічого.
+  handleDisconnect(client: Socket) {
+    const sessions = [...this.sessionsOf(client)];
+    if (sessions.length === 0) return;
 
-    client.leave(sessionId);
+    setTimeout(() => {
+      for (const sessionId of sessions) {
+        this.sessionService
+          .disconnectClient(sessionId, client.id, false)
+          .catch((e) => this.logger.error(`Помилка від'єднання клієнта від ${sessionId}`, e));
+        this.closeWorkerPage(sessionId, client.id);
+      }
+    }, RECONNECT_GRACE_MS).unref();
+  }
 
-    const pending = this.disconnectTimeouts.get(sessionId);
-    if (pending) {
-      clearTimeout(pending.timeout);
-      this.disconnectTimeouts.delete(sessionId);
+  @SubscribeMessage('join_auction')
+  async handleJoinAuction(@ConnectedSocket() client: Socket, @MessageBody() data: JoinPayload) {
+    const requestId = data?.requestId;
+    const userId = await this.authenticate(client);
+    if (!userId) {
+      client.emit('session_error', { requestId, sessionId: data?.sessionId, message: 'Unauthorized' });
+      return;
     }
 
-    await this.sessionService.leaveSession(sessionId, userId, true); // immediate = true
-
-    this.rabbitClient
-      .emit('webrtc_client_disconnect', { sessionId, clientId: client.id })
-      .subscribe({
-        error: (err) => console.error('Помилка відправки webrtc_client_disconnect:', err),
+    try {
+      const session = await this.sessionService.connect({
+        userId,
+        clientId: client.id,
+        auctionId: data.auctionId,
+        auctionAuthId: data.auctionAuthId,
+        width: data.width,
+        height: data.height,
+        preferredSessionId: data.sessionId,
       });
 
-    if (client.data.sessions) {
-      client.data.sessions.delete(sessionId);
+      this.sessionsOf(client).add(session.id);
+      client.join(session.id);
+      client.emit('session_ready', { requestId, sessionId: session.id });
+    } catch (error) {
+      // Клієнту - лише текст помилки, без внутрішньої структури винятку.
+      client.emit('session_error', {
+        requestId,
+        sessionId: data?.sessionId,
+        message: error instanceof Error ? error.message : 'Не вдалося підключитися до сесії',
+      });
     }
+  }
+
+  // Закриття вкладки користувачем: від'єднання одразу, лічильник підключень зменшується.
+  @SubscribeMessage('leave_auction')
+  async handleLeaveAuction(@ConnectedSocket() client: Socket, @MessageBody() payload: { sessionId: string }) {
+    const sessionId = payload?.sessionId;
+    if (!sessionId || !(await this.authenticate(client))) return;
+    if (!this.sessionsOf(client).has(sessionId)) return;
+
+    this.sessionsOf(client).delete(sessionId);
+    client.leave(sessionId);
+    await this.sessionService.disconnectClient(sessionId, client.id, true);
+    this.closeWorkerPage(sessionId, client.id);
   }
 
   @SubscribeMessage('webrtc_signal')
-  handleWebRtcSignal(
+  async handleWebRtcSignal(
     @ConnectedSocket() client: Socket,
-    @MessageBody() payload: { userId: string, sessionId: string; signalData: any; width: number; height: number }
+    @MessageBody() payload: { sessionId: string; signalData: any; width: number; height: number },
   ) {
+    if (!payload?.sessionId || !(await this.authenticate(client))) return;
+
+    // Сигнали WebRTC - лише для вкладки, яку цей сокет відкрив через join_auction.
+    const connection = await this.sessionService.getClientConnection(payload.sessionId, client.id);
+    if (!connection) return;
+
+    // Разом з offer воркер отримує правила саме цього користувача (статус, заборони).
+    const rules = payload.signalData?.type === 'offer'
+      ? await this.rules.forUser(connection.userId, connection.session.auctionId)
+      : undefined;
+
     this.rabbitClient
       .emit('webrtc_signal_to_worker', {
-        userId: payload.userId,
+        userId: connection.userId,
         sessionId: payload.sessionId,
         clientId: client.id,
         signalData: payload.signalData,
         width: payload.width,
         height: payload.height,
+        rules,
       })
       .subscribe({
-        next: (m) => console.log(`Відправлено до сесії: ${payload.sessionId}`),
-        error: (err) => console.error('❌ Помилка передачі WebRTC сигналу:', err),
+        error: (err) => this.logger.error('Помилка передачі WebRTC сигналу', err),
       });
   }
 }

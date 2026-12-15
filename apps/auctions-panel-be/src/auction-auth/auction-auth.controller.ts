@@ -1,3 +1,4 @@
+import { Audit } from '../audit-log/audit.decorator';
 import { Body, Controller, Delete, Get, Param, Patch, Post, Req, UseGuards } from '@nestjs/common';
 import { ApiBody, ApiCreatedResponse, getSchemaPath } from '@nestjs/swagger';
 import { Roles } from '@prisma/client';
@@ -18,7 +19,8 @@ export class AuctionAuthController {
   constructor(private readonly auctionAuthService: AuctionAuthService) { }
 
   @UseGuards(RolesGuard)
-  @RolesDecorator(Roles.Admin, Roles.SuperAdmin)
+  @RolesDecorator(Roles.SuperAdmin)
+  @Audit('catalog.account.create', 'Створено акаунт аукціону «{result.title}»')
   @Post()
   @ApiBody({ type: CreateAuctionAuthSwaggerDto })
   @ApiCreatedResponse({
@@ -27,9 +29,9 @@ export class AuctionAuthController {
       allOf: [{ $ref: getSchemaPath(CreateAuctionAuthSwaggerDto) }],
     },
   })
-  create(@Body() createAuctionAuthDto: CreateAuctionAuthDto, @Req() req) {
+  create(@Body() createAuctionAuthDto: CreateAuctionAuthDto) {
     const data = CreateAuctionAuthSchema.parse(createAuctionAuthDto);
-    return this.auctionAuthService.create(data, req.user);
+    return this.auctionAuthService.create(data);
   }
 
   @Post('select-account')
@@ -43,10 +45,10 @@ export class AuctionAuthController {
   }
 
   @UseGuards(RolesGuard)
-  @RolesDecorator(Roles.Admin, Roles.SuperAdmin)
+  @RolesDecorator(Roles.SuperAdmin)
   @Get('account/:id')
-  findOne(@Param('id') id: string, @Req() req) {
-    return this.auctionAuthService.findOne(id, req.user);
+  findOne(@Param('id') id: string) {
+    return this.auctionAuthService.findOne(id);
   }
 
   @UseGuards(RolesGuard)
@@ -57,7 +59,8 @@ export class AuctionAuthController {
   }
 
   @UseGuards(RolesGuard)
-  @RolesDecorator(Roles.Admin, Roles.SuperAdmin)
+  @RolesDecorator(Roles.SuperAdmin)
+  @Audit('catalog.account.update', 'Змінено акаунт аукціону {params.id}')
   @Patch(':id')
   @ApiBody({ type: CreateAuctionAuthSwaggerDto })
   @ApiCreatedResponse({
@@ -66,9 +69,9 @@ export class AuctionAuthController {
       allOf: [{ $ref: getSchemaPath(CreateAuctionAuthSwaggerDto) }],
     },
   })
-  update(@Param('id') id: string, @Body() updateAuctionAuthDto: UpdateAuctionAuthDto, @Req() req) {
+  update(@Param('id') id: string, @Body() updateAuctionAuthDto: UpdateAuctionAuthDto) {
     const data = UpdateAuctionAuthSchema.parse(updateAuctionAuthDto);
-    return this.auctionAuthService.update(id, data, req.user);
+    return this.auctionAuthService.update(id, data);
   }
 
   @Delete('remove-account/:accountId')
@@ -77,9 +80,10 @@ export class AuctionAuthController {
   }
 
   @UseGuards(RolesGuard)
-  @RolesDecorator(Roles.Admin, Roles.SuperAdmin)
+  @RolesDecorator(Roles.SuperAdmin)
+  @Audit('catalog.account.delete', 'Видалено акаунт аукціону {params.id}')
   @Delete(':id')
-  remove(@Param('id') id: string, @Req() req) {
-    return this.auctionAuthService.remove(id, req.user);
+  remove(@Param('id') id: string) {
+    return this.auctionAuthService.remove(id);
   }
 }
